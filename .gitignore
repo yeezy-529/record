@@ -5,3 +5,26 @@ mtg_records/
 # PyInstaller の生成物（exe は大きすぎて Git に入らないため Release で配布する）
 build/
 dist/
+
+# Packaged application and caches
+*.exe
+_internal/
+.venv/
+venv/
+.pytest_cache/
+*.log
+
+# Local settings, credentials, recordings, transcripts and vocabulary
+.env
+.env.*
+!.env.example
+settings.json
+transcription_queue.json
+固有名詞・専門用語.txt
+*.wav
+*.m4a
+*.mp3
+*.mp4
+*.recording
+runtime_check.json
+startup_metrics.json

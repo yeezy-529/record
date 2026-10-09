@@ -1,0 +1,9 @@
+# Tested with Windows / Python 3.11.
+pyaudiowpatch==0.2.12.8
+customtkinter==6.0.0
+pillow==12.2.0
+pycaw==20251023
+comtypes==1.4.16
+openai==2.37.0
+faster-whisper==1.2.0
+onnxruntime==1.23.0
