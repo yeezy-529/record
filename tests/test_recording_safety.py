@@ -120,14 +120,14 @@ def load_app():
     # Execute the actual UI controller methods with fake widgets. The installed
     # No GUI/audio runtime or real recordings are needed for this test.
     import threading
-    source = ast.parse((PROJECT / "録音.py").read_text(encoding="utf-8"))
+    source = ast.parse((PROJECT / "recorder_app.py").read_text(encoding="utf-8"))
     names = {"start_transcription_queue", "_update_analysis_elapsed", "_queue_job_started",
              "set_transcription_status", "_run_transcription_queue_worker", "_finish_transcription_queue"}
     app_node = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "App")
     app_node.body = [node for node in app_node.body if isinstance(node, ast.FunctionDef) and node.name in names]
     selected = ast.Module(body=[app_node], type_ignores=[])
     namespace = {"time": time, "Path": Path, "threading": threading, "safe_messagebox_info": lambda *a: None}
-    exec(compile(selected, str(PROJECT / "録音.py"), "exec"), namespace)
+    exec(compile(selected, str(PROJECT / "recorder_app.py"), "exec"), namespace)
     return SimpleNamespace(**namespace)
 
 
@@ -189,7 +189,8 @@ def verify_ui():
         assert not app.root.callbacks
         assert f"{int(success)}/1 件成功" in app.analysis_status_var.get()
         assert len(app.transcription_queue) == int(not success)
-    text = (PROJECT / "録音.py").read_text(encoding="utf-8")
+    text = "\n".join((PROJECT / name).read_text(encoding="utf-8")
+                     for name in ("recorder_settings.py", "recorder_app.py", "transcriber.py"))
     assert "QwenLocalModel" not in text and "QWEN_MODEL" not in text
     assert "from qwen" not in text
     print("ANALYSIS_CONTROLLER_START_PROGRESS_SUCCESS_FAILURE_OK (rendering not tested)")

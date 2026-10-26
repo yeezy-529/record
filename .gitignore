@@ -28,3 +28,12 @@ transcription_queue.json
 *.recording
 runtime_check.json
 startup_metrics.json
+
+# Generated indexes, downloaded alignment models and transcription checkpoints
+.models/
+recording_index.json
+*.partial.json
+*.pending
+*.saving
+*.txt.previous
+*.json.previous

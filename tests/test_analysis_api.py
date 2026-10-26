@@ -8,14 +8,16 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parents[1] / "録音.py"
+PROJECT = Path(__file__).resolve().parents[1]
+SOURCES = {"App": PROJECT / "recorder_app.py", "Transcriber": PROJECT / "transcriber.py"}
 
 
 def methods(class_name, names, namespace):
-    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    source = SOURCES[class_name]
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(SOURCE), "exec"), namespace)
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), "exec"), namespace)
     return namespace[class_name]
 
 
@@ -81,7 +83,7 @@ class InteractionTests(unittest.TestCase):
 
 class APITests(unittest.TestCase):
     def test_model_registry_and_presets(self):
-        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        tree = ast.parse((PROJECT / "recorder_settings.py").read_text(encoding="utf-8"))
         values = {}
         names = {"MODEL_SIZE", "MODEL_CHOICES", "MODEL_FILENAME_CODES", "PATTERN_ROUTES", "API_TRANSCRIBE_MODELS"}
         for node in tree.body:
