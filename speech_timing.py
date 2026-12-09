@@ -6,6 +6,11 @@ import threading
 import time
 import wave
 from pathlib import Path
+from recording_io import METER_RMS_GAIN, PCM16_FULL_SCALE
+
+_QUIET_METER_MAX = 5
+_QUIET_MIN_SECONDS = 1.0
+_QUIET_EDGE_SECONDS = .25
 
 _LOCK = threading.Lock()
 _MODEL = None
@@ -107,8 +112,46 @@ def align_api_text(audio_path, text, speaker, offset, duration, log=lambda *args
         return rows_from_aligned_words(words, text, speaker, offset, duration)
 
 
-def detect_activity_windows(audio_path, duration, log=lambda *args: None):
-    """Bounded-memory Silero VAD; uncertain nonzero audio is never silently dropped."""
+def _retain_audible_sections(normalized, rate):
+    """Sample spans to keep in a non-speech block; the meter uses floored RMS."""
+    import numpy as np
+    total = len(normalized)
+    hop = rate // 20  # Measure over 50ms, close to the capture meter's PCM chunk.
+    whole = total // hop * hop
+    windows = normalized[:whole].reshape(-1, hop)
+    boundary_power = ((_QUIET_METER_MAX + 1) / METER_RMS_GAIN) ** 2
+    quiet = (np.mean(windows * windows, axis=1, dtype=np.float64) < boundary_power).tolist()
+    if whole < total:
+        tail = normalized[whole:]
+        quiet.append(float(np.mean(tail * tail, dtype=np.float64)) < boundary_power)
+
+    start = 0
+    pending_quiet = None
+    cuts = []
+    pad = int(_QUIET_EDGE_SECONDS * rate)
+    # Find sustained runs of quiet frames, preserving a margin at audible edges.
+    for index, is_quiet in enumerate(quiet + [False]):
+        if is_quiet:
+            if pending_quiet is None:
+                pending_quiet = index * hop
+        elif pending_quiet is not None:
+            end = min(index * hop, total)
+            if end - pending_quiet >= int(_QUIET_MIN_SECONDS * rate):
+                a = pending_quiet + (pad if pending_quiet > 0 else 0)
+                b = end - (pad if end < total else 0)
+                if b > a:
+                    cuts.append((a, b))
+            pending_quiet = None
+    for a, b in cuts:
+        if a > start:
+            yield start, a
+        start = b
+    if start < total:
+        yield start, total
+
+
+def detect_activity_windows(audio_path, duration, log=lambda *args: None, *, skip_quiet=False):
+    """Bounded-memory VAD. Only API uploads opt into trimming confirmed quiet spans."""
     import numpy as np
     from faster_whisper.vad import get_speech_timestamps, VadOptions
     speech, uncertain = [], []
@@ -123,9 +166,11 @@ def detect_activity_windows(audio_path, duration, log=lambda *args: None):
             stream.setpos(position)
             pcm = np.frombuffer(stream.readframes(min(block, total-position)), dtype='<i2')
             if not np.any(pcm):
+                if position + len(pcm) >= total:
+                    break
                 position += block - overlap
                 continue
-            normalized = pcm.astype(np.float32) / 32768
+            normalized = pcm.astype(np.float32) / PCM16_FULL_SCALE
             peak = float(np.max(np.abs(normalized)))
             # Normalize a *detection copy* so a quiet voice is not rejected by absolute gain.
             detection = normalized / max(peak, 1e-8) * .8
@@ -135,18 +180,28 @@ def detect_activity_windows(audio_path, duration, log=lambda *args: None):
                 detected = get_speech_timestamps(detection, options)
             except Exception as exc:
                 log(f'発話検出を保守的な全音声処理へ切り替えます: {exc}')
-                detected = []
+                detected = None  # Detection failure is not evidence of silence.
             if detected:
                 for item in detected:
                     speech.append(((position + item['start'])/rate,
                                    min(duration, (position + item['end'])/rate)))
+            elif skip_quiet and detected is not None:
+                # Trim the previous "uncertain" fallback only. Detected speech and
+                # its padding are never removed on the basis of volume.
+                for start, end in _retain_audible_sections(normalized, rate):
+                    uncertain.append(((position + start)/rate,
+                                      min(duration, (position + end)/rate)))
             else:
                 # Only bit-exact digital silence can be skipped with certainty.
                 uncertain.append((position/rate, min(duration, (position+len(pcm))/rate)))
+            if position + len(pcm) >= total:
+                break
             position += block - overlap
     combined = sorted(speech + uncertain)
     merged = []
     for start, end in combined:
+        if end <= start:
+            continue
         if merged and start <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         else:

@@ -298,6 +298,57 @@ class TimingAndApiTests(unittest.TestCase):
             path=Path(folder)/'silent.wav'; make_wav(path,value=0)
             self.assertEqual(speech_timing.detect_activity_windows(path,1),([],[]))
 
+    def test_api_quiet_cut_uses_displayed_five_percent_boundary_and_duration(self):
+        with tempfile.TemporaryDirectory(dir=PROFILE.name) as folder, \
+                patch('faster_whisper.vad.get_speech_timestamps', return_value=[]):
+            path = Path(folder) / 'meter.wav'
+            t = Transcriber(Mock())
+            for value, seconds, expected in ((245, 1, []), (246, 1, [(0., 1.)]),
+                                             (245, .5, [(0., .5)])):
+                with self.subTest(value=value, seconds=seconds):
+                    make_wav(path, value=value, seconds=seconds)
+                    original = path.read_bytes()
+                    self.assertEqual(t._detect_speech_windows(path, seconds), expected)
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_detected_quiet_speech_and_vad_failure_are_not_cut(self):
+        with tempfile.TemporaryDirectory(dir=PROFILE.name) as folder:
+            path = Path(folder) / 'quiet_voice.wav'
+            make_wav(path, value=100, seconds=2)
+            t = Transcriber(Mock())
+            with patch('faster_whisper.vad.get_speech_timestamps',
+                       return_value=[{'start': 4000, 'end': 28000}]):
+                self.assertEqual(t._detect_speech_windows(path, 2), [(.25, 1.75)])
+                self.assertEqual(t._uncertain_windows, [])
+            with patch('faster_whisper.vad.get_speech_timestamps', side_effect=RuntimeError('offline')):
+                self.assertEqual(t._detect_speech_windows(path, 2), [(0., 2.)])
+                self.assertEqual(t._uncertain_windows, [(0., 2.)])
+
+    def test_cut_preserves_source_offsets_short_gap_and_audible_edges(self):
+        import numpy as np
+        rate = 16000
+        # Audible, half-second quiet, audible, two seconds quiet, audible.
+        pcm = np.repeat([400, 100, 400, 100, 400], [rate, rate//2, rate, 2*rate, rate]).astype('<i2')
+        with tempfile.TemporaryDirectory(dir=PROFILE.name) as folder:
+            path = Path(folder) / 'mixed_levels.wav'
+            with wave.open(str(path), 'wb') as stream:
+                stream.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+                stream.writeframes(pcm.tobytes())
+            t = Transcriber(Mock())
+            with patch('faster_whisper.vad.get_speech_timestamps', return_value=[]):
+                self.assertEqual(t._detect_speech_windows(path, 5.5), [(0., 2.75), (4.25, 5.5)])
+
+    def test_entire_quiet_track_skips_api_and_checkpoint_work(self):
+        with tempfile.TemporaryDirectory(dir=PROFILE.name) as folder:
+            path = Path(folder) / 'quiet.wav'
+            make_wav(path, value=100, seconds=3)
+            t = Transcriber(Mock())
+            t._new_window_worker = Mock(side_effect=AssertionError('unexpected API worker'))
+            t._load_api_checkpoint = Mock(side_effect=AssertionError('unexpected checkpoint'))
+            with patch('faster_whisper.vad.get_speech_timestamps', return_value=[]):
+                self.assertEqual(ApiWindowPipeline(t).run(path, '相手', 3, 20), [])
+            t._new_window_worker.assert_not_called()
+
     def test_forced_alignment_preserves_text_and_offsets(self):
         words=[dict(word='質問。',start=.1,end=1.,probability=.8),
                dict(word='補足。',start=7.,end=8.,probability=.8)]

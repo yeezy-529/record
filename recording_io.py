@@ -1,6 +1,76 @@
 """Bounded audio buffering: device read never waits for disk synchronization."""
 import queue
 import threading
+import sys
+from array import array
+
+PCM16_FULL_SCALE = 32768
+METER_RMS_GAIN = 800
+
+
+def pcm16_to_mono(data, channels):
+    """Downmix complete native PCM frames, never reinterpret stereo as mono."""
+    channels = int(channels)
+    if channels < 1 or len(data) % (channels * 2):
+        raise ValueError('マイク入力のチャンネル数と音声フレームが一致しません。')
+    if channels == 1:
+        return data
+    samples = array('h')
+    samples.frombytes(data)
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    it = iter(samples)
+    mono = array('h', (sum(frame) // channels for frame in zip(*([it] * channels))))
+    if sys.byteorder != 'little':
+        mono.byteswap()
+    return mono.tobytes()
+
+
+class PcmIntegrityMonitor:
+    """Bounded, advisory check for duplicated PCM pairs plus packet discontinuities.
+
+    Duplicate channels alone are normal. Only inspect already-downmixed mono,
+    and require both duplicated sample pairs and repeated large discontinuities.
+    This is a warning, not a reason to stop recording or rewrite captured audio.
+    """
+    def __init__(self, rate):
+        self.window_frames = max(4096, min(int(rate), 96000))
+        self.window_frames += self.window_frames % 2
+        self._buffer = bytearray()
+        self._frames_checked = 0
+        self._reported = False
+        self.rate = int(rate)
+
+    def feed(self, data):
+        if self._reported:
+            return None
+        if len(data) % 2:
+            raise ValueError('Incomplete mono PCM sample')
+        self._buffer.extend(data)
+        size = self.window_frames * 2
+        while len(self._buffer) >= size:
+            part = self._buffer[:size]
+            del self._buffer[:size]
+            samples = array('h')
+            samples.frombytes(part)
+            if sys.byteorder != 'little':
+                samples.byteswap()
+            pairs = len(samples) // 2
+            duplicate = sum(abs(a - b) <= 2 for a, b in zip(samples[::2], samples[1::2]))
+            # Suppress silence and normal continuous PCM (including ordinary stereo).
+            cross = [abs(samples[i] - samples[i - 1]) for i in range(2, len(samples), 2)]
+            mean_step = sum(cross) / max(1, len(cross))
+            threshold = max(2048, mean_step * 12)
+            jumps = sum(step > threshold for step in cross)
+            checked_at = self._frames_checked / max(1, self.rate)
+            self._frames_checked += self.window_frames
+            if duplicate / pairs >= .995 and mean_step >= 10 and jumps >= 3:
+                self._reported = True
+                self._buffer.clear()
+                return {'code': 'paired_pcm_discontinuity', 'at_seconds': checked_at,
+                        'duplicate_pair_ratio': round(duplicate / pairs, 6),
+                        'large_discontinuities': jumps}
+        return None
 
 
 class BufferedAudioWriter:

@@ -20,7 +20,7 @@ ASSET_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_TITLE = "レコードApp"
 
 # PRごとにこのバージョンを更新し、PRタイトルにも同じバージョンを含める。
-APP_VERSION = "1.26"
+APP_VERSION = "1.29"
 
 # 実行場所に左右されないよう、Windowsユーザーのホーム直下へ固定する。
 # 例: C:\Users\<ユーザー名>\mtg_records
@@ -56,7 +56,11 @@ def load_user_settings():
     try:
         if SETTINGS_FILE.exists():
             payload = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            return payload if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            return {}
+        if "model_size" in payload:
+            payload["model_size"] = normalize_model_size(payload["model_size"])
+        return payload
     except Exception as e:
         write_error_log("load_user_settings error", e)
     return {}
@@ -64,7 +68,7 @@ def load_user_settings():
 def save_user_settings(settings):
     """設定を一時ファイル経由で保存し、途中終了による破損を避ける。"""
     safe_settings = {
-        "model_size": settings.get("model_size", MODEL_SIZE),
+        "model_size": normalize_model_size(settings.get("model_size")),
         "mode": settings.get("mode", "標準"),
         "beam_size": int(settings.get("beam_size", BEAM_SIZE)),
         "compute_type": settings.get("compute_type", COMPUTE_TYPE),
@@ -102,19 +106,18 @@ MODEL_CHOICES = {
     "medium": "medium（標準・軽め）",
     "large-v3": "large-v3（高精度・推奨）",
     "large-v3-turbo": "large-v3-turbo（高速）",
-    "gpt-4o-mini-transcribe": "gpt-4o-mini-transcribe（API）",
-    "gpt-4o-transcribe": "gpt-4o-transcribe（API・高精度）",
-    "gpt-4o-transcribe-diarize": "gpt-4o-transcribe-diarize（API・話者分離）",
 }
+
+def normalize_model_size(value):
+    """旧モデルや壊れた設定は、サポート中の既定モデルへ移行する。"""
+    return value if isinstance(value, str) and value in MODEL_CHOICES else MODEL_SIZE
+
 
 MODEL_FILENAME_CODES = {
     "gpt-transcribe": "gt",
     "medium": "m",
     "large-v3": "la3",
     "large-v3-turbo": "la3t",
-    "gpt-4o-mini-transcribe": "4ominit",
-    "gpt-4o-transcribe": "4ot",
-    "gpt-4o-transcribe-diarize": "4otd",
 }
 
 MODE_CHOICES = {
@@ -133,56 +136,12 @@ DEFAULT_SETTINGS = {
     "noise_reduction": False,
 }
 
-API_TRANSCRIBE_MODELS = {"gpt-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-transcribe", "gpt-4o-transcribe-diarize"}
+API_TRANSCRIBE_MODELS = {"gpt-transcribe"}
 
-# OpenAI 音声文字起こしAPIは 1リクエストあたり 25MB まで。
-# 25MB の上限に対して安全マージンを取ったサイズを分割の基準にする。
-API_UPLOAD_LIMIT_BYTES = 25 * 1024 * 1024
-
-API_UPLOAD_SAFETY_BYTES = 24 * 1024 * 1024
-
-# 送信音声のビットレート。話者分離の精度を確保するため 32k から引き上げる。
-API_CHUNK_BITRATE = "64k"
-
-API_CHUNK_BITRATE_BPS = 64000
-
-# ビットレートとサイズ上限からチャンクの最大秒数を逆算する。
-# コンテナ等のオーバーヘッド分を割り引く。約48分となり、大半の会議は
-# 分割不要（＝話者分離がチャンクをまたがない）になる。
-API_CHUNK_SECONDS = int(API_UPLOAD_SAFETY_BYTES * 8 / API_CHUNK_BITRATE_BPS * 0.92)
-
-# 通常モデルの分割境界は、重複を最小限にする。
-API_OVERLAP_SECONDS = 3
-
-# 話者分離モデルが入力上限で外部分割へフォールバックした場合だけ使う。
-# 同じ発話を十分に照合できるよう、境界前後を長く重ねる。
-API_DIARIZATION_OVERLAP_SECONDS = 60
-
-# まずは API 側の会話ベースの VAD 分割に任せる。失敗した場合だけ、
-# この長さから外部分割を開始する（必要ならさらに二分割）。
-API_FALLBACK_CHUNK_SECONDS = 10 * 60
-
-API_MIN_RETRY_CHUNK_SECONDS = 60
-
-# OpenAI の話者分離用サーバーVAD。Teams の無音・環境ノイズを会話として
-# 誤検出しにくいよう、標準より少し厳しめにする。
-API_VAD_THRESHOLD = 0.65
-
-API_VAD_SILENCE_DURATION_MS = 700
-
-API_VAD_PREFIX_PADDING_MS = 300
-
-# 通常の gpt-4o-transcribe は本文だけを返すため、音声側の無音検出で
-# 発話窓を作り、その窓を時刻の正とする。
+# gpt-transcribe は本文を返す。発話区間とローカルの時刻補正で並べる。
 API_CONVERSATION_CHUNK_SECONDS = 20
-
-API_SPEECH_SILENCE_DB = -38
-
-API_SPEECH_SILENCE_SECONDS = 0.55
-
-API_SPEECH_MERGE_GAP_SECONDS = 0.8
-
 API_SPEECH_MIN_SECONDS = 0.35
+API_MIN_RETRY_CHUNK_SECONDS = 60
 
 # ローカルモデルの長い無音なし区間も、単語時刻を使って読みやすい発話へ分割する。
 LOCAL_MAX_OUTPUT_SECONDS = 20
@@ -190,11 +149,6 @@ LOCAL_MAX_OUTPUT_SECONDS = 20
 API_KEY_MASK = "******************"
 
 MIN_HISTORY_RECORDING_SECONDS = 30  # これ以下のテスト録音は保存済み一覧に表示しない
-
-# 固定の文章を prompt に渡すと、無音・短い音声でその文章自体が文字起こし
-# 結果へ混入することがある。言語は API の language="ja" 指定で制御し、
-# prompt は固有名詞・専門用語の補正だけに限定する。
-API_JAPANESE_PROMPT_HINT = ""
 
 TRANSCRIPTION_PATTERNS = {
     "online_one_to_one": "オンラインMTG: 自分 + 相手1人",

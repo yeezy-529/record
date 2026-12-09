@@ -38,7 +38,6 @@ from recorder_settings import (
     MIN_HISTORY_RECORDING_SECONDS,
     MODEL_CHOICES,
     MODEL_FILENAME_CODES,
-    MODEL_SIZE,
     MODE_CHOICES,
     PARALLEL_TRANSCRIPTION_PATTERNS,
     PATTERN_ROUTES,
@@ -118,10 +117,6 @@ class App:
         self.transcriber = Transcriber(self.add_log)
         self.app_settings = DEFAULT_SETTINGS.copy()
         self.app_settings.update(load_user_settings())
-        if self.app_settings.get("model_size") in ("qwen3-asr-0.6b", "gpt-4o-transcribe"):
-            self.app_settings["model_size"] = "gpt-transcribe"
-        elif self.app_settings.get("model_size") not in MODEL_CHOICES:
-            self.app_settings["model_size"] = MODEL_SIZE
         # APIキーはsettings.jsonへ保存しない。環境変数または毎回の入力を使う。
         self.app_settings["openai_api_key"] = ""
         # 固有名詞・専門用語はユーザー名に依存しない固定の録音フォルダで管理する。
@@ -948,14 +943,9 @@ class App:
             "  精度重視のローカルモデルです。\n\n"
             "・large-v3-turbo\n"
             "  large-v3 より速度を重視したローカルモデルです。\n\n"
-            "・gpt-4o-mini-transcribe\n"
-            "  OpenAI APIを使う文字起こしモデルです。\n\n"
             "・gpt-transcribe\n"
-            "  既定のOpenAI API文字起こしモデルです。自分・相手は音声トラックで区別します。\n\n"
-            "・gpt-4o-transcribe\n"
-            "  OpenAI APIを使う高精度な文字起こしモデルです。\n\n"
-            "・gpt-4o-transcribe-diarize\n"
-            "  OpenAI APIを使い、話者分離を行う文字起こしモデルです。\n\n"
+            "  既定のOpenAI APIモデルです。自分と相手は音声トラックで区別します。\n"
+            "  相手側の複数人やTeams参加者名の自動識別は行いません。\n\n"
             "処理モードは、ローカル文字起こしの速度と精度のバランスを選びます。\n\n"
             "・高速\n"
             "  処理速度を優先します。\n\n"
@@ -1475,7 +1465,6 @@ class App:
             route["speaker"],
             source=route["source"],
             model_size=route["model"],
-            diarized_prefix=route.get("diarized_prefix"),
         )
 
     def transcribe_manual_job(self, result):
@@ -2171,10 +2160,13 @@ class App:
 
         status = self.status_var.get()
         if "録音中" in status:
-            title_fg = self.accent_color
-            detail_fg = self.text_color
-            self.status_title_var.set("● 録音中（録音専用）" if self.recorder.record_only else "● 録音中")
-            self.status_detail_var.set(self.timer_var.get())
+            warning = getattr(self.recorder, 'capture_warning', None)
+            title_fg = '#fbbf24' if warning else self.accent_color
+            detail_fg = title_fg if warning else self.text_color
+            title = "● 録音中（録音専用）" if self.recorder.record_only else "● 録音中"
+            self.status_title_var.set("● 録音中（音声要確認）" if warning else title)
+            detail = self.timer_var.get()
+            self.status_detail_var.set(detail + ' ／ 音声の異常を検出・録音は継続中' if warning else detail)
         elif "文字起こし中" in status or self.transcription_running:
             title_fg = self.accent_color
             detail_fg = self.muted_color

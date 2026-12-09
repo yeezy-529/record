@@ -81,6 +81,9 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(len(self.notices), 2)
 
 
+RETIRED_MODELS = ("gpt-4o-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-transcribe-diarize")
+
+
 class APITests(unittest.TestCase):
     def test_model_registry_and_presets(self):
         tree = ast.parse((PROJECT / "recorder_settings.py").read_text(encoding="utf-8"))
@@ -90,12 +93,31 @@ class APITests(unittest.TestCase):
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names:
                 values[node.targets[0].id] = ast.literal_eval(node.value)
         self.assertEqual(values["MODEL_SIZE"], "gpt-transcribe")
-        self.assertIn("gpt-transcribe", values["API_TRANSCRIBE_MODELS"])
+        self.assertEqual(values["API_TRANSCRIBE_MODELS"], {"gpt-transcribe"})
         for routes in values["PATTERN_ROUTES"].values():
             self.assertTrue(all(route["model"] == "gpt-transcribe" for route in routes))
-        self.assertIn("gpt-4o-transcribe-diarize", values["MODEL_CHOICES"])
+        supported = {"gpt-transcribe", "medium", "large-v3", "large-v3-turbo"}
+        self.assertEqual(set(values["MODEL_CHOICES"]), supported)
+        self.assertEqual(set(values["MODEL_FILENAME_CODES"]), supported)
 
-    def test_new_request_schema_no_glossary_and_legacy_unchanged(self):
+    def test_settings_migrate_retired_models_and_preserve_local_model(self):
+        from unittest.mock import Mock
+        import os
+        # Read and save isolated settings; the actual profile is never used.
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"USERPROFILE": folder}):
+            import recorder_settings as settings
+            path = Path(folder) / "settings.json"
+            with patch.object(settings, "SETTINGS_FILE", path), patch.object(settings, "write_error_log", Mock()):
+                for value in (*RETIRED_MODELS, "qwen3-asr-0.6b", ["invalid"], "large-v3"):
+                    with self.subTest(model=value):
+                        data = {"model_size": value, "beam_size": 10}
+                        path.write_text(json.dumps(data), encoding="utf-8")
+                        expected = "large-v3" if value == "large-v3" else "gpt-transcribe"
+                        self.assertEqual(settings.load_user_settings(), {**data, "model_size": expected})
+                        self.assertTrue(settings.save_user_settings(data))
+                        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["model_size"], expected)
+
+    def test_request_has_no_glossary_and_rejects_retired_models(self):
         calls = []
         mod = ModuleType("openai")
         mod.BadRequestError = type("BadRequestError", (Exception,), {})
@@ -108,8 +130,7 @@ class APITests(unittest.TestCase):
                 return {"text": "テストです", "languages": [{"code": "ja"}]}
             def close(self): pass
         mod.OpenAI = Client
-        namespace = {"LANGUAGE": "ja", "API_VAD_THRESHOLD": .65,
-                     "API_VAD_SILENCE_DURATION_MS": 700, "API_VAD_PREFIX_PADDING_MS": 300}
+        namespace = {"LANGUAGE": "ja", "API_TRANSCRIBE_MODELS": {"gpt-transcribe"}}
         Transcriber = methods("Transcriber", {"_call_openai_transcription"}, namespace)
         t = Transcriber()
         t._api_client = t._api_client_key = None
@@ -122,19 +143,18 @@ class APITests(unittest.TestCase):
             t.model_size = "gpt-transcribe"
             payload = t._call_openai_transcription(audio)
             self.assertEqual(payload["text"], "テストです")
+            self.assertEqual(calls[-1]["model"], "gpt-transcribe")
+            self.assertEqual(calls[-1]["response_format"], "json")
             self.assertEqual(calls[-1]["extra_body"], {"languages": ["ja"]})
             self.assertNotIn("language", calls[-1])
             self.assertNotIn("temperature", calls[-1])
             self.assertNotIn("prompt", calls[-1])
             self.assertNotIn("keywords", calls[-1].get("extra_body", {}))
-            t.model_size = "gpt-4o-transcribe"
-            t._call_openai_transcription(audio)
-            self.assertEqual(calls[-1]["language"], "ja")
-            self.assertEqual(calls[-1]["temperature"], 0)
-            self.assertNotIn("extra_body", calls[-1])
-            t.model_size = "gpt-4o-transcribe-diarize"
-            t._call_openai_transcription(audio)
-            self.assertEqual(calls[-1]["response_format"], "diarized_json")
+            for model in RETIRED_MODELS:
+                t.model_size = model
+                with self.assertRaises(ValueError):
+                    t._call_openai_transcription(audio)
+            self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

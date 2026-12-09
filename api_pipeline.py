@@ -35,7 +35,7 @@ class ApiWindowPipeline:
         owner = self.owner
         windows = owner._detect_speech_windows(audio_path, duration)
         if not windows:
-            owner.log(f'{speaker}: デジタル無音のためAPI送信をスキップしました。')
+            owner.log(f'{speaker}: 送信対象の発話・音声区間がないためAPI送信をスキップしました。')
             return []
         owner._load_api_checkpoint(duration, chunk_seconds)
         completed = dict(getattr(owner, '_checkpoint_windows', {}))

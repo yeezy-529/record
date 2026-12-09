@@ -22,7 +22,8 @@ from recorder_settings import (
 )
 from recorder_utils import get_open_teams_title, run_hidden
 from silent_recording import is_record_only_device, is_virtual_cable
-from recording_io import BufferedAudioWriter, release_audio_session
+from recording_io import (BufferedAudioWriter, METER_RMS_GAIN, PCM16_FULL_SCALE, release_audio_session,
+                          pcm16_to_mono, PcmIntegrityMonitor)
 from recording_jobs import CaptureState
 from transcript_store import atomic_json
 
@@ -56,6 +57,9 @@ class AudioRecorder:
         self.is_recording = False
         self.state = CaptureState.IDLE
         self.capture_error = None
+        self.capture_warning = None
+        self._mic_integrity = None
+        self._input_formats = {}
         self._capture_stop = threading.Event()
 
         self.system_level = 0
@@ -86,6 +90,7 @@ class AudioRecorder:
         self.mic_rate = None
         self.system_channels = None
         self.mic_channels = None
+        self.mic_capture_channels = None
 
         self.output_dir = None
         self.system_wav = None
@@ -310,9 +315,12 @@ class AudioRecorder:
                 2,
                 max(1, int(self.system_device["maxInputChannels"]))
             )
-            # マイクは通常1話者・1マイクなのでモノラルを優先する。ヘッドセットや
-            # USBマイクの疑似ステレオを保存せず、片チャンネル欠落も避けられる。
+            # 取得はデバイス本来のチャンネル数。WASAPIのステレオ→モノラル
+            # blocking read経路を避け、保存側で完全なPCMフレームをモノラル化する。
+            self.mic_capture_channels = max(1, int(self.mic_device['maxInputChannels']))
             self.mic_channels = 1
+            self.capture_warning = None
+            self._input_formats = {}
 
             now_prefix = datetime.now().strftime("%Y年%m月%d日%H時%M分")
             # Teamsが開いていれば会議/チャット名をフォルダ名へ使う。Graph APIは使わない。
@@ -347,7 +355,7 @@ class AudioRecorder:
             )
             self.log(
                 f"マイク open: index={mic_device_index}, "
-                f"rate={self.mic_rate}, ch={self.mic_channels}, "
+                f"rate={self.mic_rate}, input_ch={self.mic_capture_channels}, save_ch=1, "
                 f"name={self.mic_device['name']}"
             )
 
@@ -361,11 +369,12 @@ class AudioRecorder:
             self.mic_stream = self._open_stream_with_fallback(
                 device_index=mic_device_index,
                 rate=self.mic_rate,
-                channels=self.mic_channels,
+                channels=self.mic_capture_channels,
                 label="マイク"
             )
 
             self._open_recording_writers()
+            self._mic_integrity = PcmIntegrityMonitor(self.mic_rate)
 
             self.capture_error = None
             self._capture_stop = threading.Event()
@@ -382,7 +391,7 @@ class AudioRecorder:
             offsets = {}
             for kind, stream, rate, channels in (
                 ("system", self.system_stream, self.system_rate, self.system_channels),
-                ("mic", self.mic_stream, self.mic_rate, self.mic_channels),
+                ("mic", self.mic_stream, self.mic_rate, self.mic_capture_channels),
             ):
                 offset = time.monotonic() - self.capture_started_at
                 stream.start_stream()
@@ -390,13 +399,17 @@ class AudioRecorder:
                 padding = int(offset * rate) * channels * 2
                 if padding:
                     self._write_recording_frame(kind, bytes(padding))
-            (self.output_dir / "recording_info.json").write_text(json.dumps({
+            atomic_json(self.output_dir / "recording_info.json", {
                 "version": APP_VERSION, "start_offsets_seconds": offsets,
                 "system_rate": self.system_rate, "mic_rate": self.mic_rate,
                 "timing": "shared_monotonic_start_with_padding",
                 "record_only": self.record_only,
                 "system_device_name": self.system_device.get("name", ""),
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
+                "mic_device_name": self.mic_device.get("name", ""),
+                "input_formats": self._input_formats,
+                "mic_saved_channels": self.mic_channels,
+                "quality_warnings": [],
+            })
             self.is_recording = True
             self.state = CaptureState.RECORDING
 
@@ -438,12 +451,13 @@ class AudioRecorder:
         default_rate = int(dev.get("defaultSampleRate", rate))
 
         channel_candidates = []
-        # 相手（loopback）は通話音質を保つためステレオを優先し、マイクは
-        # 文字起こしにも適したモノラルを優先する。
+        # マイクは常に本来のチャンネル数で取得する。2chデバイスを1ch指定で
+        # 開くと、同梱PortAudioのWASAPI blocking readで音が崩れる場合がある。
+        # 本来の形式で開けなければ、危険な1ch指定へ黙って戻さず開始を拒否する。
         preferred_channels = (
             [channels, min(2, max_ch), 1]
             if label == "相手音声"
-            else [1, channels, min(2, max_ch)]
+            else [max_ch]
         )
         for ch in preferred_channels:
             if ch and ch not in channel_candidates:
@@ -475,8 +489,22 @@ class AudioRecorder:
                             self.system_channels = ch
                             self.system_rate = int(r)
                         else:
-                            self.mic_channels = ch
+                            self.mic_capture_channels = ch
+                            self.mic_channels = 1
                             self.mic_rate = int(r)
+                        kind = 'system' if label == '相手音声' else 'mic'
+                        try:
+                            host_name = self.p.get_host_api_info_by_index(dev['hostApi'])['name']
+                        except (KeyError, TypeError, AttributeError):
+                            host_name = 'unknown'
+                        details = {'device_index': int(device_index), 'device_name': dev.get('name', ''),
+                                   'host_api': str(host_name), 'sample_rate': int(r),
+                                   'capture_channels': ch,
+                                   'saved_channels': ch if kind == 'system' else 1,
+                                   'sample_format': 'pcm_s16le', 'frames_per_read': CHUNK}
+                        self._input_formats[kind] = details
+                        self.log(f"{label} 接続確定: {details['device_name']} / {details['host_api']} / "
+                                 f"{r}Hz / 入力{ch}ch → 保存{details['saved_channels']}ch")
                         return stream
                     except Exception as e:
                         last_error = e
@@ -582,11 +610,36 @@ class AudioRecorder:
             # read()から遅れて戻ったスレッドも、停止確定後は保存先へ触れない。
             if self._capture_stop.is_set():
                 return
+            data = self._prepare_recording_frame(kind, data)
             self._append_recording_frame(kind, data)
 
     def _buffered_append(self, kind, data):
         with self._writer_locks[kind]:
+            data = self._prepare_recording_frame(kind, data)
             self._append_recording_frame(kind, data)
+
+    def _prepare_recording_frame(self, kind, data):
+        if kind != 'mic':
+            return data
+        channels = self.mic_capture_channels or self.mic_channels or 1
+        data = pcm16_to_mono(data, channels)
+        if self._mic_integrity is not None:
+            issue = self._mic_integrity.feed(data)
+            if issue:
+                self._mark_capture_warning(issue)
+        return data
+
+    def _mark_capture_warning(self, issue):
+        self.capture_warning = 'マイク音声に不連続を検出しました。入力機器・形式を確認してください。'
+        self.log(self.capture_warning + ' 録音は継続し、原音・5分バックアップを保持します。')
+        try:
+            path = self.output_dir / 'recording_info.json'
+            info = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            info.setdefault('quality_warnings', []).append(issue)
+            atomic_json(path, info)
+            update_state(self.output_dir, quality_warning=True)
+        except (OSError, ValueError, TypeError) as exc:
+            self.log(f'音声点検結果の保存に失敗しました（録音は継続）: {exc}')
 
     def _disk_error(self, kind, error):
         self.capture_error = f'{kind}: 音声保存に失敗しました: {error}'
@@ -920,7 +973,7 @@ class AudioRecorder:
                            any(getattr(self, f"{kind}_writer") is not None for kind in ("system", "mic")))
                 update_state(self.output_dir, ended_at=time.time(), status="pending",
                              capture_issue=bool(self.capture_error or pending),
-                             quality_warning=bool(self._backup_failed))
+                             quality_warning=bool(self.capture_warning or self._backup_failed))
                 self.state = CaptureState.RECOVERY_REQUIRED if pending else CaptureState.IDLE
                 if not pending:
                     info_path = self.output_dir / 'recording_info.json'
@@ -1001,7 +1054,7 @@ class AudioRecorder:
         try:
             samples = struct.unpack("<" + "h" * count, data[:count * 2])
             rms = math.sqrt(sum(s * s for s in samples) / count)
-            return int(min(100, (rms / 32768) * 800))
+            return int(min(100, (rms / PCM16_FULL_SCALE) * METER_RMS_GAIN))
 
         except Exception:
             return 0

@@ -2,35 +2,22 @@
 import hashlib
 import os
 import re
-import difflib
 import json
 import threading
 import tempfile
 import wave
 from pathlib import Path
 from recorder_settings import (
-    API_CHUNK_BITRATE,
-    API_CHUNK_SECONDS,
     API_CONVERSATION_CHUNK_SECONDS,
-    API_DIARIZATION_OVERLAP_SECONDS,
-    API_FALLBACK_CHUNK_SECONDS,
-    API_JAPANESE_PROMPT_HINT,
     API_MIN_RETRY_CHUNK_SECONDS,
-    API_OVERLAP_SECONDS,
-    API_SPEECH_MERGE_GAP_SECONDS,
     API_SPEECH_MIN_SECONDS,
-    API_SPEECH_SILENCE_DB,
-    API_SPEECH_SILENCE_SECONDS,
     API_TRANSCRIBE_MODELS,
-    API_UPLOAD_SAFETY_BYTES,
-    API_VAD_PREFIX_PADDING_MS,
-    API_VAD_SILENCE_DURATION_MS,
-    API_VAD_THRESHOLD,
     BEAM_SIZE,
     COMPUTE_TYPE,
     LANGUAGE,
     LOCAL_MAX_OUTPUT_SECONDS,
     MODEL_SIZE,
+    normalize_model_size,
     write_error_log,
 )
 from recorder_utils import run_hidden
@@ -73,9 +60,7 @@ class Transcriber:
 
     def set_settings(self, settings):
         with self.model_lock:
-            model_size = settings["model_size"]
-            if model_size == "qwen3-asr-0.6b":
-                model_size = "gpt-transcribe"
+            model_size = normalize_model_size(settings.get("model_size"))
             compute_type = settings["compute_type"]
             self.resolve_api_key(settings.get("openai_api_key", ""))
             if model_size != self.model_size or compute_type != self.compute_type:
@@ -111,13 +96,14 @@ class Transcriber:
             raise
 
     def use_model(self, model_size):
+        model_size = normalize_model_size(model_size)
         with self.model_lock:
             if model_size != self.model_size:
                 self.model = None
                 self.model_size = model_size
 
-    def transcribe_file(self, audio_path, speaker_label, source="unknown", model_size=None, diarized_prefix=None, checkpoint_source=None):
-        selected_model = model_size or self.model_size
+    def transcribe_file(self, audio_path, speaker_label, source="unknown", model_size=None, checkpoint_source=None):
+        selected_model = normalize_model_size(model_size or self.model_size)
         if self.noise_reduction_enabled and selected_model not in API_TRANSCRIBE_MODELS:
             # 後処理は文字起こし時のみ。原音は上書きしない。
             with tempfile.TemporaryDirectory(prefix="record-denoise-") as scratch:
@@ -125,18 +111,17 @@ class Transcriber:
                 self.log(f"文字起こし用のノイズ除去: {speaker_label}（原音は保持）")
                 run_hidden(["ffmpeg", "-y", "-i", str(audio_path), "-af", "afftdn=nf=-25:nt=w",
                             "-c:a", "pcm_s16le", str(prepared)], check=True, capture_output=True)
-                return self._transcribe_file_impl(prepared, speaker_label, source, model_size, diarized_prefix, checkpoint_source=checkpoint_source or audio_path)
-        return self._transcribe_file_impl(audio_path, speaker_label, source, model_size, diarized_prefix, checkpoint_source=checkpoint_source)
+                return self._transcribe_file_impl(prepared, speaker_label, source, selected_model, checkpoint_source=checkpoint_source or audio_path)
+        return self._transcribe_file_impl(audio_path, speaker_label, source, selected_model, checkpoint_source=checkpoint_source)
 
-    def _transcribe_file_impl(self, audio_path, speaker_label, source="unknown", model_size=None, diarized_prefix=None, checkpoint_source=None):
+    def _transcribe_file_impl(self, audio_path, speaker_label, source="unknown", model_size=None, checkpoint_source=None):
         try:
             if model_size:
                 self.use_model(model_size)
             self.log(f"文字起こし開始: {speaker_label}")
             rows = []
             if self.model_size in API_TRANSCRIBE_MODELS:
-                rows = self._transcribe_file_api(audio_path, speaker_label, diarized_prefix=diarized_prefix,
-                                                 checkpoint_source=checkpoint_source)
+                rows = self._transcribe_file_api(audio_path, speaker_label, checkpoint_source=checkpoint_source)
             else:
                 self.preload_model()
                 # 辞書一覧そのものの生成を避ける。APIとローカルの両経路で送信しない。
@@ -226,7 +211,7 @@ class Transcriber:
             })
         return [row for row in rows if row["text"]]
 
-    def _transcribe_file_api(self, audio_path, speaker_label, diarized_prefix=None, checkpoint_source=None):
+    def _transcribe_file_api(self, audio_path, speaker_label, checkpoint_source=None):
         api_key = self.resolve_api_key(self.openai_api_key)
         if not api_key:
             raise RuntimeError("APIモデル利用時はOpenAI APIキーを入力してください。")
@@ -237,11 +222,8 @@ class Transcriber:
         self._begin_api_checkpoint(Path(checkpoint_source) if checkpoint_source else source_path)
         temp_path = self._prepare_api_audio(source_path)
         try:
-            rows = self._transcribe_api_with_chunking(
-                temp_path, speaker_label, diarized_prefix=diarized_prefix
-            )
             # 会議のもう片側や出力が失敗しても成功済み区間を再利用する。
-            return rows
+            return self._transcribe_api_with_chunking(temp_path, speaker_label)
         finally:
             if temp_path.exists():
                 temp_path.unlink()
@@ -252,15 +234,11 @@ class Transcriber:
         if not audio_path.exists():
             raise RuntimeError(f"文字起こし対象音声が見つかりません: {audio_path}")
 
-        is_diarize = self.model_size == 'gpt-4o-transcribe-diarize'
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a" if is_diarize else '.wav') as temp_file:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp_file:
             temp_path = Path(temp_file.name)
         try:
             cmd = ['ffmpeg', '-y', '-i', str(audio_path), '-map', '0:a:0?', '-vn',
-                   '-ac', '1', '-ar', '16000']
-            cmd += (['-c:a', 'aac', '-b:a', API_CHUNK_BITRATE, '-movflags', '+faststart']
-                    if is_diarize else ['-c:a', 'pcm_s16le'])
-            cmd += [str(temp_path)]
+                   '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(temp_path)]
             if self.noise_reduction_enabled:
                 cmd[-1:-1] = ["-af", "afftdn=nf=-25:nt=w"]
                 self.log("API送信用の音声だけノイズ除去します（録音原音は保持）。")
@@ -358,53 +336,9 @@ class Transcriber:
             except Exception:
                 pass
 
-    def _clear_api_checkpoint(self):
-        path = self._checkpoint_path
-        if not path:
-            return
-        try:
-            if path.exists():
-                path.unlink()
-        except Exception as e:
-            write_error_log("Transcriber._clear_api_checkpoint error", e)
-
-    def _transcribe_api_with_chunking(self, audio_path, speaker_label, diarized_prefix=None):
+    def _transcribe_api_with_chunking(self, audio_path, speaker_label):
         duration = self._probe_duration_seconds(audio_path)
-        if self.model_size != "gpt-4o-transcribe-diarize":
-            return self._transcribe_api_speech_windows(audio_path, speaker_label, duration)
-        can_upload_as_single = (
-            duration <= API_CHUNK_SECONDS
-            and audio_path.stat().st_size <= API_UPLOAD_SAFETY_BYTES
-        )
-        if can_upload_as_single:
-            # 話者分離は API 側の auto chunking を優先する。アプリ側で先に
-            # 分割すると、チャンクごとに話者ラベルが振り直される可能性がある。
-            try:
-                return self._transcribe_api_single(
-                    audio_path, speaker_label, offset_sec=0.0, diarized_prefix=diarized_prefix
-                )
-            except RuntimeError as e:
-                if not self._is_api_input_too_large_error(e):
-                    raise
-                self.log(
-                    "APIの音声コンテキスト上限に達したため、話者照合用の重複を付けて"
-                    "安全な長さへ分割して再試行します。"
-                )
-                return self._transcribe_api_in_chunks(
-                    audio_path,
-                    speaker_label,
-                    duration,
-                    min(API_FALLBACK_CHUNK_SECONDS, duration),
-                    diarized_prefix=diarized_prefix,
-                )
-
-        return self._transcribe_api_in_chunks(
-            audio_path,
-            speaker_label,
-            duration,
-            API_CHUNK_SECONDS,
-            diarized_prefix=diarized_prefix,
-        )
+        return self._transcribe_api_speech_windows(audio_path, speaker_label, duration)
 
     def _transcribe_api_speech_windows(self, audio_path, speaker_label, duration):
         return ApiWindowPipeline(self).run(audio_path, speaker_label, duration,
@@ -420,7 +354,8 @@ class Transcriber:
 
     def _detect_speech_windows(self, audio_path, duration):
         try:
-            speech, self._uncertain_windows = detect_activity_windows(audio_path, duration, self.log)
+            speech, self._uncertain_windows = detect_activity_windows(
+                audio_path, duration, self.log, skip_quiet=True)
         except Exception as exc:
             self.log(f'VAD unavailable; preserving all non-verified audio: {exc}')
             speech, self._uncertain_windows = [(0., duration)], [(0., duration)]
@@ -439,67 +374,6 @@ class Transcriber:
             cursor = next_end
         return windows
 
-    def _transcribe_api_in_chunks(
-        self, audio_path, speaker_label, duration, chunk_seconds, diarized_prefix=None
-    ):
-        is_diarize = self.model_size == "gpt-4o-transcribe-diarize"
-        overlap_seconds = API_DIARIZATION_OVERLAP_SECONDS if is_diarize else 0
-        chunk_row_lists = []
-        completed_rows = []
-        start_sec = 0.0
-        # 通常モデルはチャンクごとに独立しているため、中断後の再開が安全。
-        # diarize はチャンク間の話者照合を最後に行うので、途中結果を混ぜない。
-        if not is_diarize:
-            completed_rows, start_sec = self._load_api_checkpoint(duration, chunk_seconds)
-        chunk_index = max(1, int(start_sec / max(1, chunk_seconds)) + 1)
-        while start_sec < duration:
-            self.log(f"API {speaker_label}: 区間 {chunk_index} [{self.fmt(start_sec)} / {self.fmt(duration)}]")
-            end_sec = min(duration, start_sec + chunk_seconds)
-            if not is_diarize and end_sec < duration:
-                end_sec = self._find_conversation_chunk_end(audio_path, start_sec, end_sec)
-            clip_start = max(0.0, start_sec - overlap_seconds if chunk_index > 1 else 0.0)
-            clip_end = min(duration, end_sec + overlap_seconds)
-            chunk_rows = self._transcribe_api_chunk_with_retry(
-                audio_path=audio_path,
-                speaker_label=speaker_label,
-                start_sec=clip_start,
-                end_sec=clip_end,
-                offset_sec=clip_start,
-                diarized_prefix=diarized_prefix,
-                diarized_chunk_index=chunk_index,
-            )
-            # 行の時刻は _transcribe_api_single で元音声基準に補正済み。
-            # 重複した音声は話者照合に使いつつ、出力では各チャンクの担当範囲を
-            # 明示して二重表示を防ぐ。
-            for row in chunk_rows:
-                row["_chunk_core_start"] = start_sec
-                row["_chunk_core_end"] = end_sec
-            if is_diarize:
-                chunk_row_lists.append(chunk_rows)
-            else:
-                completed_rows = self._merge_api_chunk_rows(completed_rows, chunk_rows)
-            start_sec = end_sec
-            if not is_diarize:
-                # API呼び出しが成功した単位で永続化する。次の送信が失敗・終了しても
-                # この地点までは再課金せずに続きから再開できる。
-                self._save_api_checkpoint(completed_rows, start_sec, duration, chunk_seconds)
-            chunk_index += 1
-
-        if not is_diarize:
-            return completed_rows
-
-        # 話者分離ではチャンクをまたいで同一話者をできるだけ同じラベルに統合する。
-        if is_diarize:
-            self._unify_diarized_speakers(
-                chunk_row_lists,
-                diarized_prefix or speaker_label or "話者",
-            )
-
-        rows = []
-        for chunk_rows in chunk_row_lists:
-            rows = self._merge_api_chunk_rows(rows, chunk_rows)
-        return rows
-
     @staticmethod
     def _is_api_input_too_large_error(error):
         message = str(error).lower()
@@ -509,87 +383,6 @@ class Transcriber:
             or "instructions + audio is too large" in message
             or ("audio duration" in message and "maximum for this model" in message)
         )
-
-    def _unify_diarized_speakers(self, chunk_row_lists, prefix):
-        # チャンク分割された diarize 結果で、チャンクをまたいで同一話者を
-        # できるだけ同じラベルにまとめる。チャンク境界のオーバーラップ区間で
-        # 同じ発話（テキスト一致）が現れることを手がかりにマッチングする。
-        # 確実な同定はできないため、マッチしない話者には新しい番号を振る
-        # （＝誤って別人を同一化しない安全側の割り当て）。
-        global_map = {}
-        next_global = [1]
-        prev_rows = []
-
-        def assign_new(key):
-            gid = next_global[0]
-            next_global[0] += 1
-            global_map[key] = gid
-            return gid
-
-        for chunk_pos, chunk_rows in enumerate(chunk_row_lists):
-            rows_by_key = {}
-            for row in chunk_rows:
-                raw = row.get("api_speaker")
-                if raw is None:
-                    continue
-                ci = row.get("api_chunk_index", chunk_pos + 1)
-                rows_by_key.setdefault((ci, raw), []).append(row)
-
-            for (ci, raw), raw_rows in rows_by_key.items():
-                key = (ci, raw)
-                if key in global_map:
-                    continue
-                matched_gid = None
-                if chunk_pos > 0:
-                    # 重複区間にある全発話を照合し、最も多く・最も強く一致した
-                    # 既存ラベルだけを引き継ぐ。最初の1文だけを見るより、長い
-                    # オーバーラップでの話者対応を安定させられる。
-                    scores = {}
-                    for row in raw_rows:
-                        normalized = self._normalized_text(row.get("text", ""))
-                        if not normalized:
-                            continue
-                        r_start = float(row.get("start", 0.0))
-                        r_end = float(row.get("end", r_start))
-                        for old in prev_rows:
-                            old_gid = old.get("_global_speaker")
-                            if old_gid is None:
-                                continue
-                            o_start = float(old.get("start", 0.0))
-                            o_end = float(old.get("end", o_start))
-                            if r_start > o_end + 2.0 or o_start > r_end + 2.0:
-                                continue
-                            old_normalized = self._normalized_text(old.get("text", ""))
-                            similarity = self._text_similarity(normalized, old_normalized)
-                            if (
-                                normalized == old_normalized
-                                or similarity >= 0.82
-                                or (len(normalized) >= 6 and (normalized in old_normalized or old_normalized in normalized))
-                            ):
-                                scores[old_gid] = scores.get(old_gid, 0.0) + max(similarity, 1.0)
-                    if scores:
-                        candidate, score = max(scores.items(), key=lambda item: item[1])
-                        # 偶然の短い一致では別人を同一化しない。1件でもほぼ完全な
-                        # 一致、または複数の一致がある場合だけ引き継ぐ。
-                        if score >= 1.0:
-                            matched_gid = candidate
-                if matched_gid is not None:
-                    global_map[key] = matched_gid
-                else:
-                    assign_new(key)
-
-            for row in chunk_rows:
-                raw = row.get("api_speaker")
-                if raw is None:
-                    continue
-                ci = row.get("api_chunk_index", chunk_pos + 1)
-                gid = global_map.get((ci, raw))
-                if gid is None:
-                    gid = assign_new((ci, raw))
-                row["_global_speaker"] = gid
-                row["speaker"] = f"{prefix}{gid}"
-
-            prev_rows = chunk_rows
 
     @staticmethod
     def _probe_duration_seconds(audio_path):
@@ -609,82 +402,26 @@ class Transcriber:
         return float((result.stdout or "0").strip() or 0.0)
 
     def _transcribe_api_chunk_with_retry(
-        self,
-        audio_path,
-        speaker_label,
-        start_sec,
-        end_sec,
-        offset_sec,
-        diarized_prefix=None,
-        diarized_chunk_index=None,
+        self, audio_path, speaker_label, start_sec, end_sec, offset_sec,
     ):
         span = max(0.1, end_sec - start_sec)
-        try:
-            pcm = self.model_size != 'gpt-4o-transcribe-diarize' and Path(audio_path).suffix.lower() == '.wav'
-            with tempfile.NamedTemporaryFile(delete=False, suffix='.wav' if pcm else '.m4a') as temp_file:
-                temp_path = Path(temp_file.name)
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-ss",
-                str(start_sec),
-                "-t",
-                str(span),
-                "-i",
-                str(audio_path),
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "aac",
-                "-b:a",
-                API_CHUNK_BITRATE,
-                str(temp_path),
-            ]
-            if pcm:
-                with wave.open(str(audio_path), 'rb') as source, wave.open(str(temp_path), 'wb') as target:
-                    target.setparams(source.getparams())
-                    source.setpos(min(source.getnframes(), int(start_sec * source.getframerate())))
-                    target.writeframes(source.readframes(round(span * source.getframerate())))
-            else:
-                run_hidden(cmd, check=True, capture_output=True, text=True, encoding='utf-8',
-                           errors='replace', timeout=600)
+        with tempfile.TemporaryDirectory(prefix="record-api-clip-") as scratch:
+            temp_path = Path(scratch) / "clip.wav"
+            with wave.open(str(audio_path), 'rb') as source, wave.open(str(temp_path), 'wb') as target:
+                target.setparams(source.getparams())
+                source.setpos(min(source.getnframes(), int(start_sec * source.getframerate())))
+                target.writeframes(source.readframes(round(span * source.getframerate())))
             try:
                 return self._transcribe_api_single(
-                    temp_path,
-                    speaker_label,
-                    offset_sec=offset_sec,
-                    fallback_duration=span,
-                    diarized_prefix=diarized_prefix,
-                    diarized_chunk_index=diarized_chunk_index,
+                    temp_path, speaker_label, offset_sec=offset_sec, fallback_duration=span,
                 )
-            except Exception as e:
-                if self._is_api_input_too_large_error(e) and span > API_MIN_RETRY_CHUNK_SECONDS:
-                    mid = self._find_split_point_near_silence(audio_path, start_sec, end_sec)
-                    left = self._transcribe_api_chunk_with_retry(
-                        audio_path,
-                        speaker_label,
-                        start_sec,
-                        mid,
-                        start_sec,
-                        diarized_prefix=diarized_prefix,
-                        diarized_chunk_index=f"{start_sec:.3f}-{mid:.3f}",
-                    )
-                    right = self._transcribe_api_chunk_with_retry(
-                        audio_path,
-                        speaker_label,
-                        mid,
-                        end_sec,
-                        mid,
-                        diarized_prefix=diarized_prefix,
-                        diarized_chunk_index=f"{mid:.3f}-{end_sec:.3f}",
-                    )
-                    return left + right
-                raise
-        finally:
-            if 'temp_path' in locals() and temp_path.exists():
-                temp_path.unlink()
+            except Exception as exc:
+                if not self._is_api_input_too_large_error(exc) or span <= API_MIN_RETRY_CHUNK_SECONDS:
+                    raise
+                mid = self._find_split_point_near_silence(audio_path, start_sec, end_sec)
+                left = self._transcribe_api_chunk_with_retry(audio_path, speaker_label, start_sec, mid, offset_sec)
+                right = self._transcribe_api_chunk_with_retry(audio_path, speaker_label, mid, end_sec, offset_sec + mid - start_sec)
+                return left + right
 
     def _find_split_point_near_silence(self, audio_path, start_sec, end_sec):
         """分割による発話切断を減らすため、中央付近の無音を優先して選ぶ。"""
@@ -723,45 +460,9 @@ class Transcriber:
             pass
         return midpoint
 
-    def _find_conversation_chunk_end(self, audio_path, start_sec, desired_end_sec):
-        """通常モデル用に、指定した区切り時刻付近の無音で会話チャンクを終える。"""
-        search_start = max(start_sec + 5.0, desired_end_sec - 6.0)
-        search_end = desired_end_sec + 4.0
-        if search_end <= search_start:
-            return desired_end_sec
-        try:
-            cmd = [
-                "ffmpeg", "-hide_banner", "-ss", str(search_start),
-                "-t", str(search_end - search_start), "-i", str(audio_path),
-                "-af", "silencedetect=noise=-35dB:d=0.45", "-f", "null", "-",
-            ]
-            result = run_hidden(
-                cmd, check=False, capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
-            )
-            starts = [float(value) + search_start for value in re.findall(
-                r"silence_start:\s*([0-9.]+)", result.stderr or ""
-            )]
-            ends = [float(value) + search_start for value in re.findall(
-                r"silence_end:\s*([0-9.]+)", result.stderr or ""
-            )]
-            candidates = [(a + b) / 2.0 for a, b in zip(starts, ends)]
-            if candidates:
-                return min(candidates, key=lambda point: abs(point - desired_end_sec))
-        except Exception:
-            pass
-        return desired_end_sec
-
-    def _build_api_prompt(self):
-        # 言語ヒント（日本語）+ 固有名詞を結合したプロンプトを作る。
-        # 英語混入・言語の取り違え・固有名詞の誤変換を減らすヒントになる。
-        parts = [API_JAPANESE_PROMPT_HINT]
-        vocab = (getattr(self, "vocab_prompt", "") or "").strip()
-        if vocab:
-            parts.append(vocab)
-        return " ".join(p for p in parts if p).strip()
-
     def _call_openai_transcription(self, audio_path):
+        if self.model_size not in API_TRANSCRIBE_MODELS:
+            raise ValueError("サポート対象外のAPI文字起こしモデルです。")
         # 公式 openai SDK 経由で文字起こしを実行する。
         # SDK が 429/5xx を Retry-After 付き指数バックオフで自動再試行するため、
         # 自前のHTTP実装・リトライループは不要になった。
@@ -783,31 +484,13 @@ class Transcriber:
             self._api_client = OpenAI(api_key=api_key, max_retries=5, timeout=120.0)
             self._api_client_key = api_key
         client = self._api_client
-        kwargs = {"model": self.model_size}
-        if self.model_size == "gpt-transcribe":
-            # Older SDKs accept additional request fields through extra_body.
-            # Do not send both language and languages; keep glossary echo protection.
-            kwargs["extra_body"] = {"languages": [LANGUAGE]}
-        else:
-            kwargs["language"] = LANGUAGE
-        if self.model_size == "gpt-4o-transcribe-diarize":
-            # 話者分離モデルは prompt パラメータをサポートしない。
-            kwargs["response_format"] = "diarized_json"
-            # 固定秒数ではなく、OpenAI の server_vad で会話の発話終端ごとに
-            # 区切る。連続した無音やTeams由来の小さなノイズを誤認識しにくい。
-            kwargs["chunking_strategy"] = {
-                "type": "server_vad",
-                "threshold": API_VAD_THRESHOLD,
-                "silence_duration_ms": API_VAD_SILENCE_DURATION_MS,
-                "prefix_padding_ms": API_VAD_PREFIX_PADDING_MS,
-            }
-        else:
-            # 短い音声で用語一覧がそのまま生成されるため、APIには辞書を送らない。
-            # 辞書ファイルは保持し、ローカルモデルの補助と混入検出に使う。
-            kwargs["response_format"] = "json"
-            # 出力のブレを抑えるため温度を 0 にする（diarize は temperature 非対応）。
-            if self.model_size != "gpt-transcribe":
-                kwargs["temperature"] = 0
+        # 現行APIには languages のみ渡す。用語一覧の読み上げを防ぐため
+        # prompt / keywords は送信しない。
+        kwargs = {
+            "model": self.model_size,
+            "response_format": "json",
+            "extra_body": {"languages": [LANGUAGE]},
+        }
 
         try:
             with open(audio_path, "rb") as fh:
@@ -866,84 +549,36 @@ class Transcriber:
         speaker_label,
         offset_sec=0.0,
         fallback_duration=0.0,
-        diarized_prefix=None,
-        diarized_chunk_index=None,
     ):
         payload = self._call_openai_transcription(audio_path)
         texts = [payload.get("text", "")] + [s.get("text", "") for s in payload.get("segments", []) or [] if isinstance(s, dict)]
         if any(self._is_prompt_echo(text) for text in texts):
             raise RuntimeError("専門用語一覧の混入を検出しました。5分バックアップを保持して処理を停止します。")
 
-        # gpt-4o-transcribe は公式仕様上 json（本文のみ）が返る。segments が
-        # 混在していても時刻付きの保証はないため、絶対に start=0 扱いしない。
-        # このアプリで切り出した実音声区間を時刻の正とする。
-        if self.model_size != "gpt-4o-transcribe-diarize":
-            text = (payload.get("text", "") or "").strip()
-            if not text:
-                text = " ".join(
-                    (seg.get("text", "") or "").strip()
-                    for seg in (payload.get("segments", []) or [])
-                    if isinstance(seg, dict)
-                ).strip()
-            text = self._remove_repetitive_filler_runs(text)
-            if not text or self._is_repetitive_filler_hallucination(text) or self._is_prompt_echo(text):
-                if text:
-                    self.log("⚠ 無音・ノイズ由来とみられる反復発話を除外しました。")
-                return []
-            try:
-                return align_api_text(audio_path, text, speaker_label, float(offset_sec),
-                                      max(.1, float(fallback_duration)), self.log)
-            except Exception as exc:
-                self.log(f'⚠ 時刻補正を保留し、推定時刻として原音を保持します: {exc}')
-            return self._split_untimed_api_text(
-                text,
-                speaker_label,
-                float(offset_sec),
-                max(0.1, float(fallback_duration)),
-            )
-
-        rows = []
-        diarized_speakers = {}
-        segments = payload.get("segments", []) or []
-        for seg in segments:
-            text = (seg.get("text", "") or "").strip()
-            if not text:
-                continue
-            if self._is_repetitive_filler_hallucination(text) or self._is_prompt_echo(text):
-                self.log("⚠ 無音・ノイズ由来とみられる短い反復発話を除外しました。")
-                continue
-            segment_speaker = speaker_label
-            if self.model_size == "gpt-4o-transcribe-diarize":
-                raw_speaker = str(seg.get("speaker", "") or "speaker").strip()
-                if raw_speaker not in diarized_speakers:
-                    diarized_speakers[raw_speaker] = len(diarized_speakers) + 1
-                prefix = diarized_prefix or speaker_label or "話者"
-                speaker_index = diarized_speakers[raw_speaker]
-                # チャンク分割時も暫定的に {prefix}{n} を付け、後段の
-                # _unify_diarized_speakers でチャンクをまたいだ話者ラベルを統合する。
-                segment_speaker = f"{prefix}{speaker_index}"
-            row = {
-                "start": float(seg.get("start", 0.0)) + offset_sec,
-                "end": float(seg.get("end", 0.0)) + offset_sec,
-                "speaker": segment_speaker,
-                "api_speaker": seg.get("speaker"),
-                "text": text,
-            }
-            if diarized_chunk_index is not None:
-                row["api_chunk_index"] = diarized_chunk_index
-            rows.append(row)
-        if not rows and self.model_size != "gpt-4o-transcribe-diarize":
-            text = (payload.get("text", "") or "").strip()
-            if text and not self._is_repetitive_filler_hallucination(text) and not self._is_prompt_echo(text):
-                rows.append({
-                    "start": float(offset_sec),
-                    "end": float(offset_sec) + max(0.0, float(fallback_duration)),
-                    "speaker": speaker_label,
-                    "text": text,
-                })
-            elif text:
-                self.log("⚠ 無音・ノイズ由来とみられる短い反復発話を除外しました。")
-        return rows
+        # API本文を元のPCMに対応付ける。未検証の話者や時刻は採用しない。
+        text = (payload.get("text", "") or "").strip()
+        if not text:
+            text = " ".join(
+                (seg.get("text", "") or "").strip()
+                for seg in (payload.get("segments", []) or [])
+                if isinstance(seg, dict)
+            ).strip()
+        text = self._remove_repetitive_filler_runs(text)
+        if not text or self._is_repetitive_filler_hallucination(text) or self._is_prompt_echo(text):
+            if text:
+                self.log("⚠ 無音・ノイズ由来とみられる反復発話を除外しました。")
+            return []
+        try:
+            return align_api_text(audio_path, text, speaker_label, float(offset_sec),
+                                  max(.1, float(fallback_duration)), self.log)
+        except Exception as exc:
+            self.log(f'⚠ 時刻補正を保留し、推定時刻として原音を保持します: {exc}')
+        return self._split_untimed_api_text(
+            text,
+            speaker_label,
+            float(offset_sec),
+            max(0.1, float(fallback_duration)),
+        )
 
     @staticmethod
     def _remove_repetitive_filler_runs(text):
@@ -968,16 +603,6 @@ class Transcriber:
         }] if text else [])
 
     @staticmethod
-    def _normalized_text(text):
-        return re.sub(r"\s+", "", (text or "")).strip().lower()
-
-    @staticmethod
-    def _text_similarity(a, b):
-        if not a or not b:
-            return 0.0
-        return difflib.SequenceMatcher(None, a, b).ratio()
-
-    @staticmethod
     def _looks_like_english(text):
         # 日本語文字を1つも含まず、ラテン文字だけがある程度続く行を
         # 「英語が混入した可能性が高い」とみなす（保守的判定）。
@@ -995,54 +620,6 @@ class Transcriber:
                 ts = self.fmt(r.get("start", 0.0))
                 snippet = (r.get("text", "") or "")[:40]
                 self.log(f"⚠ 英語が混入している可能性 [{ts}] {speaker_label}: {snippet}")
-
-    def _merge_api_chunk_rows(self, existing_rows, chunk_rows):
-        if not existing_rows or not chunk_rows:
-            return existing_rows + chunk_rows
-
-        merged = list(existing_rows)
-        for row in chunk_rows:
-            if row.get("timing") in {"speech_window", "estimated_window", "forced_alignment"}:
-                merged.append(row)
-                continue
-            # 前チャンクとの重複部分は照合には利用するが、出力の所有者は先行
-            # チャンクに固定する。これにより元録音のタイムライン上で同じ発話が
-            # 二重に並ぶことを防ぐ。
-            core_start = row.get("_chunk_core_start")
-            if core_start is not None and float(row.get("start", 0.0)) < float(core_start):
-                continue
-            normalized = self._normalized_text(row.get("text", ""))
-            duplicate = False
-            if normalized:
-                r_start = float(row.get("start", 0.0))
-                r_end = float(row.get("end", r_start))
-                overlap_seconds = (
-                    API_DIARIZATION_OVERLAP_SECONDS
-                    if row.get("api_speaker") is not None else API_OVERLAP_SECONDS
-                )
-                for old in reversed(merged):
-                    o_start = float(old.get("start", 0.0))
-                    o_end = float(old.get("end", o_start))
-                    if o_end < r_start - overlap_seconds:
-                        break
-                    # 時間帯が近接/重複している境界付近のみ重複候補とみなす。
-                    near = (r_start <= o_end + overlap_seconds) and (o_start <= r_end + overlap_seconds)
-                    if not near:
-                        continue
-                    old_norm = self._normalized_text(old.get("text", ""))
-                    # 完全一致だけでなく、高い類似度や包含関係も重複とみなす。
-                    # APIは同じ区間でも毎回わずかに違う書き起こしを返すため、
-                    # 完全一致のみだと重複が二重に残りやすい。
-                    if old_norm and (
-                        normalized == old_norm
-                        or self._text_similarity(normalized, old_norm) >= 0.82
-                        or (len(normalized) >= 6 and (normalized in old_norm or old_norm in normalized))
-                    ):
-                        duplicate = True
-                        break
-            if not duplicate:
-                merged.append(row)
-        return merged
 
     @staticmethod
     def fmt(sec):
